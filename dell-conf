@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# Sysfs / ACPI Paths
+PATH_THERMAL = Path("/sys/firmware/acpi/platform_profile")
+PATH_HYBRID_GRAPHICS = Path(
+    "/sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
+)
+PATH_BLOCK_SLEEP = Path(
+    "/sys/class/firmware-attributes/dell-wmi-sysman/attributes/BlockSleep/current_value"
+)
+
+
+def write_sysfs(path: Path, value: str) -> None:
+    """Write directly to sysfs nodes in Python instead of piping through shell echo."""
+    try:
+        with open(path, "w") as f:
+            f.write(value.strip() + "\n")
+        print(f"Mode set to: {value}")
+    except PermissionError:
+        sys.exit("[ERROR] Permission denied. Run this command with sudo.")
+    except FileNotFoundError:
+        sys.exit(f"[ERROR] Interface not found: {path}")
+    except OSError as e:
+        sys.exit(f"[ERROR] Failed writing to {path}: {e}")
+
+
+def read_sysfs(path: Path) -> str:
+    """Read value from a sysfs node."""
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return "[NOT FOUND]"
+    except Exception as e:
+        return f"[ERROR: {e}]"
+
+
+# Command Handlers
+def handle_prime(args):
+    if not args.option:
+        print(f"Current HybridGraphics mode: {read_sysfs(PATH_HYBRID_GRAPHICS)}")
+        return
+
+    if os.geteuid() != 0:
+        sys.exit("You need root privileges to change GPU modes. Use 'sudo alien prime <mode>'")
+
+    mode = args.option.lower()
+    if mode == "intel":
+        subprocess.run(["prime-select", "intel"], check=True)
+        write_sysfs(PATH_HYBRID_GRAPHICS, "Enabled")
+    elif mode == "nvidia":
+        subprocess.run(["prime-select", "on-demand"], check=True)
+        write_sysfs(PATH_HYBRID_GRAPHICS, "Disabled")
+    elif mode == "hybrid":
+        subprocess.run(["prime-select", "on-demand"], check=True)
+        write_sysfs(PATH_HYBRID_GRAPHICS, "Enabled")
+
+
+def handle_block_sleep(args):
+    if not args.option:
+        print(f"Current BlockSleep mode: {read_sysfs(PATH_BLOCK_SLEEP)}")
+        return
+
+    if os.geteuid() != 0:
+        sys.exit("You need root privileges to change BlockSleep mode. Use 'sudo alien block-sleep <mode>'")
+
+    mode = args.option.lower()
+    if mode == "on":
+        write_sysfs(PATH_BLOCK_SLEEP, "Enabled")
+    elif mode == "off":
+        write_sysfs(PATH_BLOCK_SLEEP, "Disabled")
+
+
+def handle_thermal(args):
+    if not args.option:
+        print(f"Current thermal mode: {read_sysfs(PATH_THERMAL)}")
+        return
+
+    if os.geteuid() != 0:
+        sys.exit("You need root privileges to change thermal mode. Use 'sudo alien thermal <mode>'")
+
+    write_sysfs(PATH_THERMAL, args.option.lower())
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="alien",
+        description="Unified hardware and firmware control utility for Alienware/Dell systems.",
+    )
+    subparsers = parser.add_subparsers(dest="feature", required=True, help="Subcommand feature")
+
+    # alien prime [intel|hybrid|nvidia]
+    parser_prime = subparsers.add_parser("prime", help="Manage HybridGraphics and prime-select modes")
+    parser_prime.add_argument(
+        "option",
+        nargs="?",
+        choices=["intel", "hybrid", "nvidia"],
+        help="Target GPU mode (omitting displays current state)",
+    )
+    parser_prime.set_defaults(func=handle_prime)
+
+    # alien block-sleep [on|off]
+    parser_sleep = subparsers.add_parser("block-sleep", help="Enable or disable firmware ACPI BlockSleep")
+    parser_sleep.add_argument(
+        "option",
+        nargs="?",
+        choices=["on", "off"],
+        help="Turn block-sleep on or off (omitting displays current state)",
+    )
+    parser_sleep.set_defaults(func=handle_block_sleep)
+
+    # alien thermal [performance|balanced|quiet|cool]
+    parser_thermal = subparsers.add_parser("thermal", help="Manage ACPI platform profile thermal modes")
+    parser_thermal.add_argument(
+        "option",
+        nargs="?",
+        choices=["performance", "balanced", "quiet", "cool"],
+        help="Target thermal mode (omitting displays current state)",
+    )
+    parser_thermal.set_defaults(func=handle_thermal)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

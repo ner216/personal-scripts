@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+
+# Imports
+import subprocess
+import argparse
+import os
+
+SET_TRUE = "echo Enabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/BlockSleep/current_value"
+SET_FALSE = "echo Disabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/BlockSleep/current_value"
+CURRENT_MODE = "cat /sys/class/firmware-attributes/dell-wmi-sysman/attributes/BlockSleep/current_value"
+
+def set_mode(mode: str) -> None:
+    try:
+        status_result = subprocess.run(mode, shell=True ,capture_output=True, text=True)
+        print(f"Mode switched to: {status_result.stdout}")
+    except Exception as e:
+        print("[ERROR] Unable to change mode")
+        exit(status_result.returncode)
+
+def print_mode() -> None:
+    os.system(CURRENT_MODE)
+
+def main():
+    parser = argparse.ArgumentParser(description="Change platform block-sleep modes.")
+
+    parser.add_argument("-s", "--set", type=str, help="Specify block-sleep mode to switch to [on|off]")
+    parser.add_argument("-q", "--query", action="store_true", help="View the current block-sleep mode")
+
+    args = parser.parse_args()
+
+    if args.query == True:
+        print_mode()
+    else:
+        if os.geteuid() != 0:
+            exit("You need to have root privileges to run this script.")
+
+        if args.set == "on":
+            set_mode(SET_TRUE)
+        elif args.set == "off":
+            set_mode(SET_FALSE)
+        else:
+            print("Invalid options; use 'block-sleep --help'")
+
+if __name__ == "__main__":
+    main()
