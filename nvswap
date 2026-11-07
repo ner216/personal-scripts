@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+#
+# nvcontrol - NVIDIA/Nouveau Switcher & RPM Fusion Installer for Fedora (Wayland)
+# Target: Alienware ac16250
+#
+
+set -euo pipefail
+
+CONF_DIR="/etc/modprobe.d"
+NVIDIA_BLOCK_CONF="$CONF_DIR/blacklist-nvidia.conf"
+NOUVEAU_BLOCK_CONF="$CONF_DIR/blacklist-nouveau.conf"
+GPU_BLOCK_CONF="$CONF_DIR/blacklist-nvidia-gpu.conf"
+GPU_REMOVE_SERVICE="/etc/systemd/system/nvcontrol-remove-nvidia.service"
+GPU_REMOVE_SERVICE_NAME="nvcontrol-remove-nvidia.service"
+GPU_REMOVE_HELPER="/usr/local/libexec/nvcontrol-remove-nvidia-pci"
+GPU_BLACKLIST_MODULES="nouveau,nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
+GPU_BLACKLIST_ARGS="rd.driver.blacklist=$GPU_BLACKLIST_MODULES modprobe.blacklist=$GPU_BLACKLIST_MODULES"
+
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "[ERROR] This script must be run as root (use sudo)." >&2
+        exit 1
+    fi
+}
+
+clean_old_configs() {
+    rm -f "$CONF_DIR/nvidia-power-save.conf"
+    rm -f "$CONF_DIR/nvidia-pm.conf"
+    rm -f /etc/udev/rules.d/00-remove-nvidia.rules
+    rm -f /etc/udev/rules.d/80-nvidia-pm.rules
+}
+
+clear_gpu_disable() {
+    rm -f "$GPU_BLOCK_CONF"
+    rm -f "$GPU_REMOVE_HELPER"
+
+    if [[ -f "$GPU_REMOVE_SERVICE" ]]; then
+        systemctl disable "$GPU_REMOVE_SERVICE_NAME" >/dev/null 2>&1 || true
+        rm -f "$GPU_REMOVE_SERVICE"
+        systemctl daemon-reload
+    fi
+
+    grubby --update-kernel=ALL --remove-args="$GPU_BLACKLIST_ARGS"
+}
+
+check_nvidia_pci_functions() {
+    local spec bdf expected_vendor expected_device device_dir
+
+    for spec in "0000:01:00.0 0x10de 0x2d19" "0000:01:00.1 0x10de 0x22eb"; do
+        read -r bdf expected_vendor expected_device <<< "$spec"
+        device_dir="/sys/bus/pci/devices/$bdf"
+
+        if [[ ! -r "$device_dir/vendor" || ! -r "$device_dir/device" ]] ||
+            [[ "$(<"$device_dir/vendor")" != "$expected_vendor" || "$(<"$device_dir/device")" != "$expected_device" ]]; then
+            echo "[ERROR] Expected NVIDIA PCI function $bdf ($expected_vendor:$expected_device) was not found." >&2
+            return 1
+        fi
+    done
+}
+
+remove_nvidia_pci_functions() {
+    local spec bdf expected_vendor expected_device device_dir
+
+    for spec in "0000:01:00.0 0x10de 0x2d19" "0000:01:00.1 0x10de 0x22eb"; do
+        read -r bdf expected_vendor expected_device <<< "$spec"
+        device_dir="/sys/bus/pci/devices/$bdf"
+
+        [[ -e "$device_dir/remove" ]] || continue
+        if [[ "$(<"$device_dir/vendor")" != "$expected_vendor" || "$(<"$device_dir/device")" != "$expected_device" ]]; then
+            echo "[WARN] Skipping unexpected PCI device at $bdf."
+            continue
+        fi
+
+        printf '1' > "$device_dir/remove"
+    done
+}
+
+install_nvidia() {
+    echo "=== [1/5] Enabling RPM Fusion Repositories ==="
+    dnf install -y \
+        "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" \
+        "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm"
+
+    echo "=== [2/5] Installing Kernel Headers, Tools & Mokutil ==="
+    dnf install -y kernel-devel kernel-headers akmods kmodtool mokutil
+
+    echo "=== [3/5] Configuring AKMOD Key for Secure Boot ==="
+    if [ ! -f /etc/pki/akmods/certs/public_key.der ]; then
+        kmodgenca -a
+    fi
+
+    echo "Enrolling MOK key for Secure Boot..."
+    echo "Note: You will be prompted to create a one-time password."
+    echo "Remember this password; you will enter it upon reboot in the blue MOKManager screen."
+    mokutil --import /etc/pki/akmods/certs/public_key.der || true
+
+    echo "=== [4/5] Installing NVIDIA Driver & CUDA Libraries ==="
+    dnf install -y akmod-nvidia xorg-x11-drv-nvidia-cuda
+
+    echo "=== [5/5] Triggering AKMOD Build ==="
+    echo "Compiling and signing kernel modules (this may take 2-5 minutes)..."
+    akmods --force
+
+    # Stage system for NVIDIA boot by default
+    use_nvidia
+
+    echo ""
+    echo "====================================================================="
+    echo "[COMPLETE] Installation finished."
+    echo "IMPORTANT: Reboot your laptop now. When prompted by the blue MOK screen:"
+    echo "  1. Select 'Enroll MOK'"
+    echo "  2. Select 'Continue'"
+    echo "  3. Select 'Yes' to confirm"
+    echo "  4. Enter the password you created above"
+    echo "====================================================================="
+}
+
+use_nvidia() {
+    echo "=== Staging Switch to NVIDIA Proprietary Driver ==="
+    clear_gpu_disable
+    clean_old_configs
+
+    # 1. Unblock NVIDIA
+    rm -f "$NVIDIA_BLOCK_CONF"
+
+    # 2. Block Nouveau
+    cat << 'EOF' > "$NOUVEAU_BLOCK_CONF"
+# Managed by nvcontrol
+blacklist nouveau
+EOF
+    echo "[+] Created blacklist for Nouveau: $NOUVEAU_BLOCK_CONF"
+
+    # 3. Configure bootloader args via grubby
+    echo "[*] Updating kernel boot arguments for NVIDIA..."
+    grubby --update-kernel=ALL --args="rd.driver.blacklist=nouveau modprobe.blacklist=nouveau nvidia-drm.modeset=1"
+
+    echo ""
+    echo "[DONE] System staged for NVIDIA proprietary driver."
+    echo "Run 'sudo reboot' for changes to take effect."
+}
+
+use_nouveau() {
+    echo "=== Staging Switch to Nouveau (Open-Source) Driver ==="
+    clear_gpu_disable
+    clean_old_configs
+
+    # 1. Unblock Nouveau
+    rm -f "$NOUVEAU_BLOCK_CONF"
+
+    # 2. Block NVIDIA modules
+    cat << 'EOF' > "$NVIDIA_BLOCK_CONF"
+# Managed by nvcontrol
+blacklist nvidia
+blacklist nvidia_drm
+blacklist nvidia_modeset
+blacklist nvidia_uvm
+install nouveau /bin/false
+install nvidia /bin/false
+install nvidia_drm /bin/false
+install nvidia_modeset /bin/false
+install nvidia_uvm /bin/false
+EOF
+    echo "[+] Created blacklist for NVIDIA: $NVIDIA_BLOCK_CONF"
+
+    # 3. Configure bootloader args via grubby
+    echo "[*] Updating kernel boot arguments for Nouveau..."
+    grubby --update-kernel=ALL --remove-args="rd.driver.blacklist=nouveau modprobe.blacklist=nouveau nvidia-drm.modeset=1"
+
+    echo ""
+    echo "[DONE] System staged for Nouveau open-source driver."
+    echo "Run 'sudo reboot' for changes to take effect."
+}
+
+disable_gpu() {
+    echo "=== Staging NVIDIA GPU Disable ==="
+    check_nvidia_pci_functions
+
+    cat << 'EOF' > "$GPU_BLOCK_CONF"
+# Managed by nvcontrol
+blacklist nouveau
+blacklist nvidia
+blacklist nvidia_drm
+blacklist nvidia_modeset
+blacklist nvidia_uvm
+EOF
+
+    install -D -m 0755 -- "$0" "$GPU_REMOVE_HELPER"
+
+    cat << EOF > "$GPU_REMOVE_SERVICE"
+[Unit]
+Description=Remove the NVIDIA GPU from the PCI bus (nvcontrol)
+After=systemd-udev-trigger.service
+Before=display-manager.service
+ConditionPathExists=/sys/bus/pci/devices/0000:01:00.0
+
+[Service]
+Type=oneshot
+ExecStart=$GPU_REMOVE_HELPER _remove-pci
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    grubby --update-kernel=ALL --remove-args="rd.driver.blacklist=nouveau modprobe.blacklist=nouveau"
+    grubby --update-kernel=ALL --args="$GPU_BLACKLIST_ARGS"
+    systemctl daemon-reload
+    systemctl enable "$GPU_REMOVE_SERVICE_NAME"
+
+    echo "[DONE] NVIDIA modules are blacklisted and PCI removal is staged."
+    echo "Run 'sudo reboot' for changes to take effect."
+}
+
+enable_gpu() {
+    local previous_mode="default"
+
+    if [[ -f "$NOUVEAU_BLOCK_CONF" ]]; then
+        previous_mode="nvidia"
+    elif [[ -f "$NVIDIA_BLOCK_CONF" ]]; then
+        previous_mode="nouveau"
+    fi
+
+    echo "=== Staging NVIDIA GPU Enable ==="
+    clear_gpu_disable
+
+    case "$previous_mode" in
+        nvidia)
+            use_nvidia
+            ;;
+        nouveau)
+            use_nouveau
+            ;;
+        *)
+            echo "[DONE] GPU disable settings removed; default driver selection is preserved."
+            echo "Run 'sudo reboot' for changes to take effect."
+            ;;
+    esac
+}
+
+show_status() {
+    echo "=== Driver Configuration Status ==="
+
+    if [[ -f "$GPU_BLOCK_CONF" ]]; then
+        echo "Staged for Next Boot : NVIDIA GPU disabled (PCI removal)"
+    elif [[ -f "$NOUVEAU_BLOCK_CONF" ]]; then
+        echo "Staged for Next Boot : NVIDIA (Proprietary)"
+    elif [[ -f "$NVIDIA_BLOCK_CONF" ]]; then
+        echo "Staged for Next Boot : NOUVEAU (Open-Source)"
+    else
+        echo "Staged for Next Boot : DEFAULT / UNMANAGED"
+    fi
+
+    echo ""
+    if [[ -e /sys/bus/pci/devices/0000:01:00.0 ]]; then
+        echo "Current NVIDIA PCI Device : Present"
+    else
+        echo "Current NVIDIA PCI Device : Removed / not enumerated"
+    fi
+
+    echo ""
+    echo "=== Current Runtime Status ==="
+    if lsmod | grep -q "^nvidia "; then
+        echo "Active Kernel Driver : NVIDIA (Proprietary)"
+    elif lsmod | grep -q "^nouveau "; then
+        echo "Active Kernel Driver : NOUVEAU (Open-Source)"
+    else
+        echo "Active Kernel Driver : None loaded (or using fallback)"
+    fi
+
+    echo ""
+    echo "Active Modules:"
+    lsmod | grep -E "^nvidia|^nouveau" || echo "  (None)"
+}
+
+check_root
+
+case "${1:-}" in
+    _remove-pci)
+        remove_nvidia_pci_functions
+        ;;
+    install)
+        install_nvidia
+        ;;
+    disable)
+        disable_gpu
+        ;;
+    enable)
+        enable_gpu
+        ;;
+    nvidia)
+        use_nvidia
+        ;;
+    nouveau)
+        use_nouveau
+        ;;
+    status)
+        show_status
+        ;;
+    *)
+        echo "Usage: $0 {install|disable|enable|nvidia|nouveau|status}"
+        echo ""
+        echo "Commands:"
+        echo "  install  - Sets up RPM Fusion, enrolls MOK key for Secure Boot, and builds akmod-nvidia"
+        echo "  disable  - Blacklists NVIDIA drivers and removes the GPU from PCI on next boot"
+        echo "  enable   - Removes GPU disable settings and restores the previously staged driver mode"
+        echo "  nvidia   - Stages system to load the proprietary NVIDIA driver on next boot"
+        echo "  nouveau  - Stages system to load the open-source Nouveau driver on next boot"
+        echo "  status   - Displays the currently active driver and the next boot target"
+        exit 1
+        ;;
+esac
+
