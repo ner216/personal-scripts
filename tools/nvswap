@@ -15,6 +15,7 @@ GPU_REMOVE_SERVICE_NAME="nvcontrol-remove-nvidia.service"
 GPU_REMOVE_HELPER="/usr/local/libexec/nvcontrol-remove-nvidia-pci"
 GPU_BLACKLIST_MODULES="nouveau,nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
 GPU_BLACKLIST_ARGS="rd.driver.blacklist=$GPU_BLACKLIST_MODULES modprobe.blacklist=$GPU_BLACKLIST_MODULES"
+HYBRID_GRAPHICS_CURRENT="/sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
 
 check_root() {
     if [[ $EUID -ne 0 ]]; then
@@ -271,41 +272,97 @@ show_status() {
     lsmod | grep -E "^nvidia|^nouveau" || echo "  (None)"
 }
 
+set_hybrid_mode() {
+    local value
+
+    case "$1" in
+        hybrid-on)
+            value="Enabled"
+            ;;
+        hybrid-off)
+            value="Disabled"
+            ;;
+    esac
+
+    if [[ ! -e "$HYBRID_GRAPHICS_CURRENT" ]]; then
+        echo "[ERROR] Dell HybridGraphics firmware attribute is unavailable: $HYBRID_GRAPHICS_CURRENT" >&2
+        return 1
+    fi
+
+    if ! printf '%s\n' "$value" > "$HYBRID_GRAPHICS_CURRENT"; then
+        echo "[ERROR] Unable to set HybridGraphics to $value." >&2
+        return 1
+    fi
+
+    echo "[DONE] HybridGraphics set to $value."
+}
+
+show_usage() {
+    echo "Usage: $0 COMMAND [HYBRID_MODE]"
+    echo ""
+    echo "Commands:"
+    echo "  install     - Sets up RPM Fusion, enrolls MOK key for Secure Boot, and builds akmod-nvidia"
+    echo "  disable     - Blacklists NVIDIA drivers and removes the GPU from PCI on next boot"
+    echo "  enable      - Removes GPU disable settings and restores the previously staged driver mode"
+    echo "  nvidia      - Stages system to load the proprietary NVIDIA driver on next boot"
+    echo "  nouveau     - Stages system to load the open-source Nouveau driver on next boot"
+    echo "  status      - Displays the currently active driver and the next boot target"
+    echo "  hybrid-on   - Enables HybridGraphics in BIOS"
+    echo "  hybrid-off  - Disables HybridGraphics in BIOS"
+    echo ""
+    echo "Example: $0 nvidia hybrid-off"
+}
+
 check_root
 
-case "${1:-}" in
-    _remove-pci)
-        remove_nvidia_pci_functions
-        ;;
-    install)
-        install_nvidia
-        ;;
-    disable)
-        disable_gpu
-        ;;
-    enable)
-        enable_gpu
-        ;;
-    nvidia)
-        use_nvidia
-        ;;
-    nouveau)
-        use_nouveau
-        ;;
-    status)
-        show_status
-        ;;
-    *)
-        echo "Usage: $0 {install|disable|enable|nvidia|nouveau|status}"
-        echo ""
-        echo "Commands:"
-        echo "  install  - Sets up RPM Fusion, enrolls MOK key for Secure Boot, and builds akmod-nvidia"
-        echo "  disable  - Blacklists NVIDIA drivers and removes the GPU from PCI on next boot"
-        echo "  enable   - Removes GPU disable settings and restores the previously staged driver mode"
-        echo "  nvidia   - Stages system to load the proprietary NVIDIA driver on next boot"
-        echo "  nouveau  - Stages system to load the open-source Nouveau driver on next boot"
-        echo "  status   - Displays the currently active driver and the next boot target"
-        exit 1
-        ;;
-esac
+if [[ $# -eq 0 || $# -gt 2 ]]; then
+    show_usage
+    exit 1
+fi
+
+if [[ $# -eq 2 ]]; then
+    case "$1:$2" in
+        nvidia:hybrid-on|nvidia:hybrid-off|nouveau:hybrid-on|nouveau:hybrid-off|hybrid-on:nvidia|hybrid-off:nvidia|hybrid-on:nouveau|hybrid-off:nouveau)
+            ;;
+        *)
+            echo "[ERROR] Only nvidia/nouveau can be combined with hybrid-on/hybrid-off." >&2
+            show_usage
+            exit 1
+            ;;
+    esac
+fi
+
+for command in "$@"; do
+    case "$command" in
+        _remove-pci)
+            remove_nvidia_pci_functions
+            ;;
+        install)
+            install_nvidia
+            ;;
+        disable)
+            disable_gpu
+            ;;
+        enable)
+            enable_gpu
+            ;;
+        nvidia)
+            use_nvidia
+            ;;
+        nouveau)
+            use_nouveau
+            ;;
+        status)
+            show_status
+            ;;
+        hybrid-on|hybrid-off)
+            set_hybrid_mode "$command"
+            ;;
+        *)
+            echo "[ERROR] Unknown command: $command" >&2
+            show_usage
+            exit 1
+            ;;
+    esac
+done
 
