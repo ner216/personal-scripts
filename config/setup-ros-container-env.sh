@@ -5,9 +5,25 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 # --- Configuration ---
-HOST_SSH_DIR="/home/nolan/.ssh"
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+if ! USER_ENTRY=$(getent passwd "${TARGET_USER}"); then
+  echo "Error: could not find account for ${TARGET_USER}." >&2
+  exit 1
+fi
+IFS=: read -r _ _ _ _ _ USER_HOME _ <<< "${USER_ENTRY}"
+if [[ -z "${USER_HOME}" || "${USER_HOME}" != /* ]]; then
+  echo "Error: invalid home directory for ${TARGET_USER}." >&2
+  exit 1
+fi
+
+HOST_HOME="${USER_HOME%%/Distrobox/*}"
+if [[ "${HOST_HOME}" == "${USER_HOME}" ]]; then
+  HOST_HOME="${USER_HOME}"
+fi
+
+HOST_SSH_DIR="${HOST_HOME}/.ssh"
 SSH_KEY_PATH="${HOST_SSH_DIR}/id_ed25519"
-WORKSPACE_DIR="${HOME}/Projects/ros_ora26"
+WORKSPACE_DIR="${HOST_HOME}/Distrobox/ros_ora26"
 REPO_URL="git@github.com:oaklandrobotics/ros_ora26.git"
 ROS_DISTRO="jazzy"
 
@@ -37,16 +53,18 @@ sudo apt update && sudo apt install ros-dev-tools -y
 sudo apt install ros-jazzy-desktop -y
 
 echo "==> [4/6] Configuring ~/.bashrc..."
-BASHRC_FILE="${HOME}/.bashrc"
+BASHRC_FILE="${USER_HOME}/.bashrc"
 MARKER_START="# >>> DISTROBOX USER ADDITIONS >>>"
 MARKER_END="# <<< DISTROBOX USER ADDITIONS <<<"
+
+sudo -u "${TARGET_USER}" -- touch "${BASHRC_FILE}"
 
 # Remove existing block if re-running the script
 if grep -qF "${MARKER_START}" "${BASHRC_FILE}"; then
   sed -i "/${MARKER_START}/,/${MARKER_END}/d" "${BASHRC_FILE}"
 fi
 
-cat << EOF >> "${BASHRC_FILE}"
+cat << 'EOF' >> "${BASHRC_FILE}"
 
 # >>> DISTROBOX USER ADDITIONS >>>
 cd ~
@@ -65,36 +83,37 @@ fi
 EOF
 
 echo "==> [5/6] Configuring SSH access..."
-# If using a custom --home, symlink host ~/.ssh if container ~/.ssh doesn't exist
-if [[ "${HOME}" != "/home/nolan" && -d "${HOST_SSH_DIR}" && ! -e "${HOME}/.ssh" ]]; then
-  ln -s "${HOST_SSH_DIR}" "${HOME}/.ssh"
+if [[ ! -d "${HOST_SSH_DIR}" ]]; then
+  echo "Warning: SSH directory not found at ${HOST_SSH_DIR}." >&2
 fi
 
 # Ensure ssh-agent is running (if not forwarded from host) and load key
-if [[ -z "${SSH_AUTH_SOCK:-}" ]] || ! ssh-add -l >/dev/null 2>&1; then
-  eval "$(ssh-agent -s)"
+if [[ -z "${SSH_AUTH_SOCK:-}" ]] || ! sudo -u "${TARGET_USER}" -- env SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" ssh-add -l >/dev/null 2>&1; then
+  eval "$(sudo -u "${TARGET_USER}" -- ssh-agent -s)"
 fi
 
 if [[ -f "${SSH_KEY_PATH}" ]]; then
-  ssh-add "${SSH_KEY_PATH}"
+  sudo -u "${TARGET_USER}" -- env SSH_AUTH_SOCK="${SSH_AUTH_SOCK}" ssh-add "${SSH_KEY_PATH}"
 else
   echo "Warning: SSH key not found at ${SSH_KEY_PATH}. Git clone over SSH may fail." >&2
 fi
 
 # Pre-populate GitHub host key to avoid interactive authenticity prompt
-mkdir -p "${HOME}/.ssh"
-ssh-keyscan -H github.com >> "${HOME}/.ssh/known_hosts" 2>/dev/null
-
-echo "==> [6/6] Cloning workspace repository and initializing submodules..."
-mkdir -p "${WORKSPACE_DIR}"
-if [[ ! -d "${WORKSPACE_DIR}/src/.git" ]]; then
-  git clone "${REPO_URL}" "${WORKSPACE_DIR}/src"
-else
-  echo "Repository already exists at ${WORKSPACE_DIR}/src, pulling latest..."
-  git -C "${WORKSPACE_DIR}/src" pull
+if [[ -d "${HOST_SSH_DIR}" ]]; then
+  sudo -u "${TARGET_USER}" -- touch "${HOST_SSH_DIR}/known_hosts"
+  ssh-keyscan -H github.com >> "${HOST_SSH_DIR}/known_hosts" 2>/dev/null
 fi
 
-git -C "${WORKSPACE_DIR}/src" submodule update --init --recursive
+echo "==> [6/6] Cloning workspace repository and initializing submodules..."
+sudo -u "${TARGET_USER}" -- mkdir -p "${WORKSPACE_DIR}"
+if [[ ! -d "${WORKSPACE_DIR}/src/.git" ]]; then
+  sudo -u "${TARGET_USER}" -- env SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" git clone "${REPO_URL}" "${WORKSPACE_DIR}/src"
+else
+  echo "Repository already exists at ${WORKSPACE_DIR}/src, pulling latest..."
+  sudo -u "${TARGET_USER}" -- env SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" git -C "${WORKSPACE_DIR}/src" pull
+fi
+
+sudo -u "${TARGET_USER}" -- env SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" git -C "${WORKSPACE_DIR}/src" submodule update --init --recursive
 
 echo ""
 echo "Setup complete! Run 'source ~/.bashrc' or restart your container shell to apply changes."
