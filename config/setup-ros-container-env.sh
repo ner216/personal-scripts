@@ -23,7 +23,7 @@ fi
 
 HOST_SSH_DIR="${HOST_HOME}/.ssh"
 SSH_KEY_PATH="${HOST_SSH_DIR}/id_ed25519"
-WORKSPACE_DIR="${HOST_HOME}/Distrobox/ros_ora26"
+WORKSPACE_DIR="${HOST_HOME}/Distrobox/jazzy/ros_ora26"
 REPO_URL="git@github.com:oaklandrobotics/ros_ora26.git"
 ROS_DISTRO="jazzy"
 
@@ -45,8 +45,10 @@ sudo add-apt-repository universe
 
 sudo apt update && sudo apt install curl -y
 export ROS_APT_SOURCE_VERSION=$(curl -s https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest | grep -F "tag_name" | awk -F'"' '{print $4}')
-curl -L -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo ${UBUNTU_CODENAME:-${VERSION_CODENAME}})_all.deb"
-sudo dpkg -i /tmp/ros2-apt-source.deb
+ROS_APT_SOURCE_DEB=$(mktemp --tmpdir ros2-apt-source.XXXXXX)
+trap 'rm -f -- "${ROS_APT_SOURCE_DEB}"' EXIT
+curl -L -o "${ROS_APT_SOURCE_DEB}" "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo ${UBUNTU_CODENAME:-${VERSION_CODENAME}})_all.deb"
+sudo dpkg -i "${ROS_APT_SOURCE_DEB}"
 
 sudo apt update && sudo apt install ros-dev-tools -y
 
@@ -64,9 +66,9 @@ if grep -qF "${MARKER_START}" "${BASHRC_FILE}"; then
   sed -i "/${MARKER_START}/,/${MARKER_END}/d" "${BASHRC_FILE}"
 fi
 
-cat << 'EOF' >> "${BASHRC_FILE}"
+printf '\n%s\nexport ROS_DISTRO=%q\n' "${MARKER_START}" "${ROS_DISTRO}" >> "${BASHRC_FILE}"
 
-# >>> DISTROBOX USER ADDITIONS >>>
+cat << 'EOF' >> "${BASHRC_FILE}"
 cd ~
 if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
   source "/opt/ros/${ROS_DISTRO}/setup.bash"
