@@ -4,10 +4,22 @@
 import subprocess
 import argparse
 import os
+from pathlib import Path
 
 SET_TRUE = "echo Enabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
 SET_FALSE = "echo Disabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
 CURRENT_MODE = "cat /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
+INTEL_GPU_BLACKLIST = Path("/etc/modprobe.d/blacklist-intel-gpu.conf")
+INTEL_GPU_BLACKLIST_CONTENT = "blacklist i915\nblacklist xe\n"
+
+
+def set_integrated_gpu_blacklist(enabled: bool) -> None:
+    if enabled:
+        INTEL_GPU_BLACKLIST.write_text(INTEL_GPU_BLACKLIST_CONTENT)
+    else:
+        INTEL_GPU_BLACKLIST.unlink(missing_ok=True)
+
+    subprocess.run(["update-initramfs", "-u"], check=True)
 
 def set_mode(mode: str) -> None:
     try:
@@ -24,7 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description="Change Nvidia GPU modes.")
 
     parser.add_argument("-s", "--set", type=str, help="Specify HybridGraphics mode to switch to [intel|hybrid|nvidia]")
-    parser.add_argument("-q", "--query", action="store_true", help="View the current block-sleep mode")
+    parser.add_argument("-q", "--query", action="store_true", help="View the current Hybrid Graphics mode")
 
     args = parser.parse_args()
 
@@ -37,12 +49,15 @@ def main():
         if args.set == "intel":
             os.system("prime-select intel")
             set_mode(SET_TRUE)
+            set_integrated_gpu_blacklist(False)
         elif args.set == "nvidia":
             os.system("prime-select on-demand")
             set_mode(SET_FALSE)
+            set_integrated_gpu_blacklist(True)
         elif args.set == "hybrid":
             os.system("prime-select on-demand")
             set_mode(SET_TRUE)
+            set_integrated_gpu_blacklist(False)
         else:
             print("Invalid options; use 'prime-configure --help'")
 
