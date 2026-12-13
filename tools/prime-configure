@@ -30,7 +30,8 @@ def set_mode(mode: str) -> None:
         exit(status_result.returncode)
 
 def print_mode() -> None:
-    os.system(CURRENT_MODE)
+    print(f"Current Hybrid Graphics mode: {subprocess.getoutput(CURRENT_MODE)}")
+    print(f"Current Nvidia GPU mode: {subprocess.getoutput('prime-select query')}")
 
 def main():
     parser = argparse.ArgumentParser(description="Change Nvidia GPU modes.")
