@@ -37,6 +37,7 @@ def main():
     parser = argparse.ArgumentParser(description="Change Nvidia GPU modes.")
 
     parser.add_argument("-s", "--set", type=str, help="Specify HybridGraphics mode to switch to [intel|hybrid|nvidia]")
+    parser.add_argument("--block-intel", action="store_true", help="Used along side nvidia setting to blacklist i915/xe")
     parser.add_argument("-q", "--query", action="store_true", help="View the current Hybrid Graphics mode")
 
     args = parser.parse_args()
@@ -54,7 +55,10 @@ def main():
         elif args.set == "nvidia":
             os.system("prime-select on-demand")
             set_mode(SET_FALSE)
-            set_integrated_gpu_blacklist(True)
+            if args.block_intel == True:
+                set_integrated_gpu_blacklist(True)
+            else:
+                set_integrated_gpu_blacklist(False)
         elif args.set == "hybrid":
             os.system("prime-select on-demand")
             set_mode(SET_TRUE)
