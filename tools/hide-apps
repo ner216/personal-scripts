@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+SYSTEM_APPLICATIONS = Path("/usr/share/applications")
+LOCAL_APPLICATIONS = Path.home() / ".local/share/applications"
+HIDDEN_DIRECTORY = Path.home() / ".config/hidden-desktop-files"
+SHALLOW_REGISTRY = HIDDEN_DIRECTORY / ".shallow-overrides.json"
+
+STATUS_MESSAGES: list[str] = []
+
+USE_COLOR = (
+    sys.stdout.isatty()
+    and os.environ.get("TERM") != "dumb"
+    and "NO_COLOR" not in os.environ
+)
+
+
+def color(text: str, code: str) -> str:
+    if not USE_COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def heading(text: str) -> str:
+    return color(text, "1;36")
+
+
+def success(text: str) -> str:
+    return color(text, "1;32")
+
+
+def warning(text: str) -> str:
+    return color(text, "1;33")
+
+
+def error(text: str) -> str:
+    return color(text, "1;31")
+
+
+def prompt(text: str) -> str:
+    return color(text, "1;34")
+
+
+def muted(text: str) -> str:
+    return color(text, "2")
+
+
+def report_status(text: str) -> None:
+    STATUS_MESSAGES.append(text)
+
+
+def read_desktop(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(error(f"Error reading {path}: {exc}"), file=sys.stderr)
+        return ""
+
+
+def desktop_name(path: Path) -> str:
+    section = False
+    for line in read_desktop(path).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped == "[Desktop Entry]"
+            continue
+        if section and stripped.lower().startswith("name="):
+            return stripped.split("=", 1)[1].strip()
+    return path.stem
+
+
+def desktop_matches(path: Path, query: str) -> bool:
+    text = read_desktop(path)
+    searchable = [path.name, path.stem]
+    section = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped == "[Desktop Entry]"
+            continue
+        if section:
+            lower = stripped.lower()
+            if lower.startswith(("name=", "genericname=", "comment=", "exec=")):
+                searchable.append(stripped.split("=", 1)[1].strip())
+
+    needle = query.casefold()
+    return any(needle in value.casefold() for value in searchable)
+
+
+def find_visible_matches(query: str) -> list[Path]:
+    matches = []
+    seen = set()
+    for directory in (LOCAL_APPLICATIONS, SYSTEM_APPLICATIONS):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.desktop"), key=lambda item: item.name.lower()):
+            if desktop_matches(path, query):
+                key = path.name
+                if key not in seen:
+                    matches.append(path)
+                    seen.add(key)
+    return matches
+
+
+def find_visible_matches_for_queries(query_text: str) -> list[Path]:
+    matches = []
+    seen = set()
+    for query in query_text.split():
+        for path in find_visible_matches(query):
+            if str(path) not in seen:
+                matches.append(path)
+                seen.add(str(path))
+    return matches
+
+
+def is_hidden(path: Path) -> bool:
+    section = False
+    for line in read_desktop(path).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped == "[Desktop Entry]"
+            continue
+        if section and stripped.lower() == "hidden=true":
+            return True
+    return False
+
+
+def set_hidden(path: Path, hidden: bool) -> bool:
+    text = read_desktop(path)
+    if not text:
+        return False
+
+    lines = text.splitlines()
+    section_index = None
+    in_desktop_entry = False
+    changed = False
+    output = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_desktop_entry and section_index is not None:
+                section_index = None
+            in_desktop_entry = stripped == "[Desktop Entry]"
+            output.append(line)
+            continue
+
+        if in_desktop_entry and stripped.lower().startswith("hidden="):
+            if hidden:
+                output.append("Hidden=true")
+            elif not stripped.lower().startswith("hidden=true"):
+                output.append(line)
+            changed = True
+            continue
+
+        output.append(line)
+
+    if hidden and not changed:
+        for index, line in enumerate(output):
+            if line.strip() == "[Desktop Entry]":
+                output.insert(index + 1, "Hidden=true")
+                break
+        else:
+            output.extend(["", "[Desktop Entry]", "Hidden=true"])
+
+    result = "\n".join(output).rstrip() + "\n"
+
+    if path.is_relative_to(SYSTEM_APPLICATIONS):
+        try:
+            import tempfile
+
+            mode = path.stat().st_mode & 0o777
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as temp:
+                temp.write(result)
+                temp_path = temp.name
+            completed = subprocess.run(
+                ["sudo", "-A", "install", "-m", f"{mode:o}", "--", temp_path, str(path)],
+                check=False,
+            )
+            Path(temp_path).unlink(missing_ok=True)
+            if completed.returncode != 0:
+                print(error("Could not update the system desktop file."), file=sys.stderr)
+                return False
+            return True
+        except OSError as exc:
+            print(error(f"Could not update {path}: {exc}"), file=sys.stderr)
+            return False
+
+    try:
+        path.write_text(result, encoding="utf-8")
+        return True
+    except OSError as exc:
+        print(error(f"Could not update {path}: {exc}"), file=sys.stderr)
+        return False
+
+
+def load_shallow_registry() -> dict[str, str]:
+    try:
+        return json.loads(SHALLOW_REGISTRY.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_shallow_registry(registry: dict[str, str]) -> None:
+    HIDDEN_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    try:
+        SHALLOW_REGISTRY.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(warning(f"Warning: could not save shallow-hide metadata: {exc}"), file=sys.stderr)
+
+
+def shallow_hide(path: Path) -> bool:
+    if path.is_relative_to(SYSTEM_APPLICATIONS):
+        LOCAL_APPLICATIONS.mkdir(parents=True, exist_ok=True)
+        override = LOCAL_APPLICATIONS / path.name
+        try:
+            shutil.copy2(path, override)
+        except OSError as exc:
+            print(error(f"Could not create local override: {exc}"), file=sys.stderr)
+            return False
+        if not set_hidden(override, True):
+            return False
+        registry = load_shallow_registry()
+        registry[str(override)] = str(path)
+        save_shallow_registry(registry)
+        report_status(success(f"Shallow hidden via local override: {override}"))
+        return True
+
+    if set_hidden(path, True):
+        report_status(success(f"Shallow hidden: {path}"))
+        return True
+    return False
+
+
+def run_sudo(args: list[str]) -> bool:
+    completed = subprocess.run(["sudo", "-A", *args], check=False)
+    return completed.returncode == 0
+
+
+def full_hide(path: Path) -> bool:
+    HIDDEN_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    destination = HIDDEN_DIRECTORY / path.name
+
+    if destination.exists():
+        print(error(f"Cannot hide: {destination} already exists."), file=sys.stderr)
+        return False
+
+    if path.is_relative_to(SYSTEM_APPLICATIONS):
+        if not run_sudo(["mv", "--", str(path), str(destination)]):
+            print(error("Could not move the system desktop file."), file=sys.stderr)
+            return False
+    else:
+        try:
+            shutil.move(str(path), str(destination))
+        except OSError as exc:
+            print(error(f"Could not move {path}: {exc}"), file=sys.stderr)
+            return False
+
+    (HIDDEN_DIRECTORY / f"{path.name}.origin").write_text(
+        str(path), encoding="utf-8"
+    )
+    report_status(success(f"Full hidden: {path.name} -> {destination}"))
+    return True
+
+
+def find_hidden_shallow() -> list[Path]:
+    hidden = []
+    seen = set()
+    registry = load_shallow_registry()
+
+    for directory in (LOCAL_APPLICATIONS, SYSTEM_APPLICATIONS):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.desktop"), key=lambda item: item.name.lower()):
+            if is_hidden(path):
+                if str(path) in registry or path.is_relative_to(LOCAL_APPLICATIONS):
+                    if str(path) not in seen:
+                        hidden.append(path)
+                        seen.add(str(path))
+                elif path.is_relative_to(SYSTEM_APPLICATIONS):
+                    hidden.append(path)
+                    seen.add(str(path))
+    return hidden
+
+
+def find_hidden_full() -> list[Path]:
+    if not HIDDEN_DIRECTORY.is_dir():
+        return []
+    return sorted(
+        (
+            path
+            for path in HIDDEN_DIRECTORY.glob("*.desktop")
+            if not path.name.endswith(".desktop.origin")
+        ),
+        key=lambda item: item.name.lower(),
+    )
+
+
+def unhide_shallow(path: Path) -> bool:
+    registry = load_shallow_registry()
+    origin = registry.pop(str(path), None)
+
+    if origin:
+        try:
+            path.unlink()
+            save_shallow_registry(registry)
+            report_status(success(f"Unhidden: removed local override {path}"))
+            return True
+        except OSError as exc:
+            print(error(f"Could not remove local override: {exc}"), file=sys.stderr)
+            return False
+
+    if set_hidden(path, False):
+        save_shallow_registry(registry)
+        report_status(success(f"Unhidden: {path}"))
+        return True
+    return False
+
+
+def unhide_full(path: Path) -> bool:
+    origin_file = HIDDEN_DIRECTORY / f"{path.name}.origin"
+    if origin_file.is_file():
+        origin = Path(origin_file.read_text(encoding="utf-8").strip())
+    else:
+        origin = LOCAL_APPLICATIONS / path.name
+
+    if origin.exists():
+        print(error(f"Cannot unhide: destination already exists: {origin}"), file=sys.stderr)
+        return False
+
+    origin.parent.mkdir(parents=True, exist_ok=True)
+    if origin.is_relative_to(SYSTEM_APPLICATIONS):
+        if not run_sudo(["mv", "--", str(path), str(origin)]):
+            print(error("Could not restore the system desktop file."), file=sys.stderr)
+            return False
+    else:
+        try:
+            shutil.move(str(path), str(origin))
+        except OSError as exc:
+            print(f"Could not restore {path}: {exc}", file=sys.stderr)
+            return False
+
+    origin_file.unlink(missing_ok=True)
+    report_status(success(f"Unhidden: {origin}"))
+    return True
+
+
+def choose_multiple(items: list[object], selection_prompt: str) -> list[object]:
+    if not items:
+        report_status(warning("No matching desktop files found."))
+        return []
+
+    for index, item in enumerate(items, 1):
+        if isinstance(item, Path):
+            if item.is_relative_to(HIDDEN_DIRECTORY):
+                label = f"{item.name} (full hidden)"
+            else:
+                label = f"{desktop_name(item)} [{item}]"
+        elif isinstance(item, tuple) and len(item) == 2:
+            path, kind = item
+            label = f"{desktop_name(path)} [{path}] ({kind})"
+        else:
+            label = str(item)
+        print(f"{color(str(index) + '.', '1;33')} {label}")
+    print(f"{color('all.', '1;33')} {heading('Select all')}")
+
+    while True:
+        answer = input(selection_prompt).strip()
+        if answer.lower() in ("b", "back", "c", "cancel", "q", "quit"):
+            return []
+        if answer.lower() == "all":
+            return list(items)
+
+        selected = set()
+        valid = True
+        for part in answer.replace(",", " ").split():
+            if "-" in part:
+                bounds = part.split("-", 1)
+                if len(bounds) != 2 or not all(bound.strip().isdigit() for bound in bounds):
+                    valid = False
+                    break
+                start, end = (int(bound.strip()) for bound in bounds)
+                if start > end:
+                    start, end = end, start
+                if start < 1 or end > len(items):
+                    valid = False
+                    break
+                selected.update(range(start - 1, end))
+            elif part.isdigit():
+                index = int(part)
+                if 1 <= index <= len(items):
+                    selected.add(index - 1)
+                else:
+                    valid = False
+                    break
+            else:
+                valid = False
+                break
+
+        if valid and selected:
+            return [items[index] for index in sorted(selected)]
+
+        print(warning("Enter numbers separated by commas or ranges (for example: 1,3-5), 'all', or 'c' to cancel."))
+
+
+def hide_app() -> None:
+    query_text = input(prompt("App name(s) to hide (space-separated): ")).strip()
+    if query_text.lower() in ("c", "cancel"):
+        print(warning("Cancelled."))
+        return
+    if not query_text:
+        print(warning("App name(s) cannot be empty."))
+        return
+
+    matches = find_visible_matches_for_queries(query_text)
+    selected = choose_multiple(matches, prompt("Select desktop file numbers or 'c' to cancel: "))
+    if not selected:
+        return
+
+    print(f"{heading('shallow')} {muted('— add Hidden=true')}")
+    print(f"{heading('full')} {muted('— move to the hidden desktop file directory')}")
+    choice = input(prompt("Hide type [shallow/full/c]: ")).strip().lower()
+    if choice in ("c", "cancel"):
+        print(warning("Cancelled."))
+        return
+    if choice in ("shallow", "s"):
+        for path in selected:
+            shallow_hide(path)
+    elif choice in ("full", "f"):
+        for path in selected:
+            full_hide(path)
+    else:
+        print(warning("Cancelled."))
+
+
+def unhide_app() -> None:
+    shallow = find_hidden_shallow()
+    full = find_hidden_full()
+    matches = [(path, "shallow") for path in shallow] + [(path, "full") for path in full]
+
+    if not matches:
+        report_status(warning("No hidden desktop files found."))
+        return
+
+    print(heading("Hidden desktop files:"))
+    print(f"{color('all.', '1;33')} {heading('Unhide all hidden apps')}")
+    selected = choose_multiple(matches, prompt("Select hidden desktop file numbers, 'all', or 'c' to cancel: "))
+    if not selected:
+        return
+
+    for path, kind in selected:
+        if kind == "shallow":
+            unhide_shallow(path)
+        else:
+            unhide_full(path)
+
+
+def clear_screen() -> None:
+    print("\033[2J\033[H", end="", flush=True)
+
+
+def main() -> None:
+    while True:
+        clear_screen()
+        print(heading("Desktop app hide/unhide utility"))
+        if STATUS_MESSAGES:
+            print(heading("\nLast result(s):"))
+            for message in STATUS_MESSAGES:
+                print(message)
+            STATUS_MESSAGES.clear()
+        print(f"\n{color('1.', '1;33')} {heading('Hide an app')}")
+        print(f"{color('2.', '1;33')} {heading('Show hidden apps')}")
+        print(f"{color('q.', '1;33')} {heading('Quit')}")
+        choice = input(prompt("Choose [1/2/q]: ")).strip()
+        if choice == "1":
+            hide_app()
+        elif choice == "2":
+            unhide_app()
+        elif choice.lower() in ("q", "quit"):
+            break
+        else:
+            print(warning("Invalid choice."))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print(warning("\nCancelled."))
