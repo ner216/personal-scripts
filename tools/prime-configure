@@ -4,6 +4,7 @@
 import subprocess
 import argparse
 import os
+import sys
 from pathlib import Path
 
 SET_TRUE = "echo Enabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
@@ -12,6 +13,30 @@ CURRENT_MODE = "cat /sys/class/firmware-attributes/dell-wmi-sysman/attributes/Hy
 GPU_POWER_STATE = "cat /sys/class/drm/card1/device/power_state"
 INTEL_GPU_BLACKLIST = Path("/etc/modprobe.d/blacklist-intel-gpu.conf")
 INTEL_GPU_BLACKLIST_CONTENT = "blacklist i915\nblacklist xe\n"
+
+USE_COLOR = (
+    sys.stdout.isatty()
+    and os.environ.get("TERM") != "dumb"
+    and "NO_COLOR" not in os.environ
+)
+
+
+def color(text: str, code: str) -> str:
+    if not USE_COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def label(text: str) -> str:
+    return color(text, "1;36")
+
+
+def success(text: str) -> str:
+    return color(text, "1;32")
+
+
+def error(text: str) -> str:
+    return color(text, "1;31")
 
 
 def set_integrated_gpu_blacklist(enabled: bool) -> None:
@@ -25,17 +50,17 @@ def set_integrated_gpu_blacklist(enabled: bool) -> None:
 def set_mode(mode: str) -> None:
     try:
         status_result = subprocess.run(mode, shell=True ,capture_output=True, text=True)
-        print(f"Mode switched to: {status_result.stdout}")
-    except Exception as e:
-        print("[ERROR] Unable to change mode")
-        exit(status_result.returncode)
+        print(f"{label('Mode switched to')}: {success(status_result.stdout.strip())}")
+    except Exception:
+        print(error("[ERROR] Unable to change mode"), file=sys.stderr)
+        raise
 
 def print_mode() -> None:
-    print(f"Current Hybrid Graphics mode (BIOS): {subprocess.getoutput(CURRENT_MODE)}")
-    print(f"Current Ubuntu prime-select mode: {subprocess.getoutput('prime-select query')}")
+    print(f"{label('Current Hybrid Graphics mode (BIOS)')}: {subprocess.getoutput(CURRENT_MODE)}")
+    print(f"{label('Current Ubuntu prime-select mode')}: {subprocess.getoutput('prime-select query')}")
 
 def print_power_mode() -> None:
-    print(f"Current GPU power mode: {subprocess.getoutput(GPU_POWER_STATE)}")
+    print(f"{label('Current GPU power mode')}: {subprocess.getoutput(GPU_POWER_STATE)}")
 
 def main():
     parser = argparse.ArgumentParser(description="Change Nvidia GPU modes.")
@@ -55,7 +80,7 @@ def main():
         print_power_mode()
     else:
         if os.geteuid() != 0:
-            exit("You need to have root privileges to run this script.")
+            exit(error("You need to have root privileges to run this script."))
 
         if requested_mode == "intel":
             os.system("prime-select intel")
@@ -73,7 +98,7 @@ def main():
             set_mode(SET_TRUE)
             set_integrated_gpu_blacklist(False)
         else:
-            print("Invalid options; use 'prime-configure --help'")
+            print(error("Invalid options; use 'prime-configure --help'"))
 
 if __name__ == "__main__":
     main()
