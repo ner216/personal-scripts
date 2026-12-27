@@ -9,6 +9,7 @@ from pathlib import Path
 SET_TRUE = "echo Enabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
 SET_FALSE = "echo Disabled | sudo tee /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
 CURRENT_MODE = "cat /sys/class/firmware-attributes/dell-wmi-sysman/attributes/HybridGraphics/current_value"
+GPU_POWER_STATE = "cat /sys/class/drm/card1/device/power_state"
 INTEL_GPU_BLACKLIST = Path("/etc/modprobe.d/blacklist-intel-gpu.conf")
 INTEL_GPU_BLACKLIST_CONTENT = "blacklist i915\nblacklist xe\n"
 
@@ -30,36 +31,44 @@ def set_mode(mode: str) -> None:
         exit(status_result.returncode)
 
 def print_mode() -> None:
-    print(f"Current Hybrid Graphics mode: {subprocess.getoutput(CURRENT_MODE)}")
-    print(f"Current Nvidia GPU mode: {subprocess.getoutput('prime-select query')}")
+    print(f"Current Hybrid Graphics mode (BIOS): {subprocess.getoutput(CURRENT_MODE)}")
+    print(f"Current Ubuntu prime-select mode: {subprocess.getoutput('prime-select query')}")
+
+def print_power_mode() -> None:
+    print(f"Current GPU power mode: {subprocess.getoutput(GPU_POWER_STATE)}")
 
 def main():
     parser = argparse.ArgumentParser(description="Change Nvidia GPU modes.")
 
     parser.add_argument("-s", "--set", type=str, help="Specify HybridGraphics mode to switch to [intel|hybrid|nvidia]")
-    parser.add_argument("--block-intel", action="store_true", help="Used along side nvidia setting to blacklist i915/xe")
+    parser.add_argument("mode", nargs="?", choices=["intel", "hybrid", "nvidia"], help="HybridGraphics mode to switch to")
+    parser.add_argument("-b", "--block-intel", action="store_true", help="Used alongside nvidia setting to blacklist i915/xe")
     parser.add_argument("-q", "--query", action="store_true", help="View the current Hybrid Graphics mode")
+    parser.add_argument("-p", "--power-mode", action="store_true", help="View the current GPU power mode")
 
     args = parser.parse_args()
+    requested_mode = args.set or args.mode
 
     if args.query == True:
         print_mode()
+    elif args.power_mode == True:
+        print_power_mode()
     else:
         if os.geteuid() != 0:
             exit("You need to have root privileges to run this script.")
 
-        if args.set == "intel":
+        if requested_mode == "intel":
             os.system("prime-select intel")
             set_mode(SET_TRUE)
             set_integrated_gpu_blacklist(False)
-        elif args.set == "nvidia":
+        elif requested_mode == "nvidia":
             os.system("prime-select on-demand")
             set_mode(SET_FALSE)
             if args.block_intel == True:
                 set_integrated_gpu_blacklist(True)
             else:
                 set_integrated_gpu_blacklist(False)
-        elif args.set == "hybrid":
+        elif requested_mode == "hybrid":
             os.system("prime-select on-demand")
             set_mode(SET_TRUE)
             set_integrated_gpu_blacklist(False)
