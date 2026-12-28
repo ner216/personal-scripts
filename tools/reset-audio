@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [[ "${1:-}" == "--rebind-hda-only" ]]; then
+    if [[ $EUID -ne 0 ]]; then
+        echo "The HDA rebind step must run as root." >&2
+        exit 1
+    fi
+
+    echo "Rebinding Intel HDA audio..."
+    echo "0000:00:1f.3" > /sys/bus/pci/drivers/snd_hda_intel/unbind
+    sleep 2
+    echo "0000:00:1f.3" > /sys/bus/pci/drivers/snd_hda_intel/bind
+    sleep 3
+    exit 0
+fi
+
+if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    target_user="$SUDO_USER"
+    target_uid="$(id -u "$target_user")"
+    exec runuser -u "$target_user" -- \
+        env XDG_RUNTIME_DIR="/run/user/$target_uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$target_uid/bus" \
+            "$0" "${@}"
+fi
+
+find_hdmi_sinks() {
+    pw-dump 2>/dev/null | python3 -c '
+import json, sys
+
+try:
+    objects = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+
+for obj in objects:
+    props = obj.get("info", {}).get("props", {})
+    if obj.get("type") != "PipeWire:Interface:Node":
+        continue
+    if props.get("media.class") != "Audio/Sink":
+        continue
+    path = str(props.get("api.alsa.pcm.path", "")).lower()
+    name = " ".join(str(v) for v in (
+        props.get("alsa.name"),
+        props.get("node.name"),
+        props.get("node.nick"),
+        props.get("node.description"),
+    )).lower()
+    if "hdmi" in path or "hdmi" in name or "displayport" in name:
+        print(obj["id"])
+' 2>/dev/null
+}
+
+find_tv_connected_sink() {
+    pw-dump 2>/dev/null | python3 -c '
+import json, sys
+
+try:
+    objects = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+
+for obj in objects:
+    props = obj.get("info", {}).get("props", {})
+    if obj.get("type") != "PipeWire:Interface:Node":
+        continue
+    if props.get("media.class") != "Audio/Sink":
+        continue
+    nick = str(props.get("node.nick") or "").lower()
+    name = str(props.get("node.name") or "").lower()
+    path = str(props.get("api.alsa.pcm.path") or "").lower()
+    if "hdmi" in path or "hdmi" in name or "hdmi" in nick:
+        print(obj["id"])
+' 2>/dev/null
+}
+
+if ! command -v wpctl >/dev/null || ! command -v pw-dump >/dev/null; then
+    echo "PipeWire audio tools are missing (wpctl/pw-dump)." >&2
+    exit 1
+fi
+
+# Force a display modeset/DPMS cycle. This refreshes the i915 HDMI/DP
+# audio component and is much closer to reconnecting the adapter.
+if gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+    --object-path /org/gnome/Mutter/DisplayConfig \
+    --method org.freedesktop.DBus.Properties.Set \
+    org.gnome.Mutter.DisplayConfig PowerSaveMode "<int32 3>" >/dev/null 2>&1; then
+    sleep 3
+    gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+        --object-path /org/gnome/Mutter/DisplayConfig \
+        --method org.freedesktop.DBus.Properties.Set \
+        org.gnome.Mutter.DisplayConfig PowerSaveMode "<int32 0>" >/dev/null 2>&1
+    sleep 3
+fi
+
+# Rebind only the Intel PCH HDA controller, refreshing its codec/ELD state
+# without removing or restarting the GPU or desktop session.
+if command -v sudo >/dev/null; then
+    sudo -A "$0" --rebind-hda-only
+elif command -v pkexec >/dev/null; then
+    pkexec "$0" --rebind-hda-only
+else
+    echo "Root privileges are required to rebind the HDA controller." >&2
+    exit 1
+fi
+
+# Restart WirePlumber first; if the HDMI node is still missing, reset all
+# user PipeWire audio services in the order used by systemd.
+systemctl --user restart wireplumber.service
+sleep 2
+
+sink_id="$(find_tv_connected_sink | head -n1)"
+
+if [[ -z "$sink_id" ]]; then
+    systemctl --user restart pipewire-pulse.service pipewire.service wireplumber.service
+    sleep 4
+    sink_id="$(find_hdmi_sinks | head -n1)"
+fi
+
+if [[ -z "$sink_id" ]]; then
+    echo "No HDMI/DisplayPort sink was found. Verify that the TV is connected and on." >&2
+    exit 2
+fi
+
+wpctl set-default "$sink_id"
+wpctl set-mute "$sink_id" 0
+wpctl set-volume "$sink_id" 100%
+
+echo "Reset PipeWire and selected TV sink $sink_id."
+wpctl status
